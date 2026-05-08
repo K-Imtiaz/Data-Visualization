@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>UK Renewable Energy Dashboard</title>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        :root {
+            --bg-color: #f8f9fa;
+            --card-bg: #ffffff;
+            --text-main: #212529;
+            --accent: #0366d6;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            margin: 0;
+            padding: 20px;
+            height: 100vh;
+            box-sizing: border-box;
+            display: flex;
+            flex-direction: column;
+        }
+        header { text-align: center; margin-bottom: 20px; }
+        header h1 { margin: 0; color: var(--accent); font-size: 26px;}
+        header p { margin: 5px 0 0 0; color: #6c757d; }
+        
+        .dashboard-container {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            flex-grow: 1;
+            min-height: 0; 
+            max-width: 1900px;
+            margin: 0 auto;
+            width: 100%;
+        }
+        .panel {
+            background-color: var(--card-bg);
+            border-radius: 10px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+        }
+        .panel-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+            border-bottom: 1px solid #e9ecef;
+            padding-bottom: 10px;
+        }
+        .panel-title { font-size: 17px; font-weight: 600; }
+        
+        /* Interactive Controls */
+        .controls { display: flex; align-items: center; gap: 12px; }
+        .btn {
+            background: #e9ecef; border: none; padding: 6px 12px;
+            border-radius: 4px; cursor: pointer; font-weight: 500;
+            transition: background 0.2s, transform 0.1s;
+        }
+        .btn:hover { background: #dee2e6; }
+        .btn:active { transform: scale(0.95); }
+        .btn-play { background: #28a745; color: white; }
+        .btn-play:hover { background: #218838; }
+        .btn-pause { background: #dc3545; color: white; }
+        .btn-pause:hover { background: #c82333; }
+        
+        input[type=range] { width: 180px; cursor: pointer; }
+
+        .chart-container { flex-grow: 1; position: relative; width: 100%; height: 100%; }
+        svg { width: 100%; height: 100%; }
+        
+        .tooltip {
+            position: absolute; background: rgba(33, 37, 41, 0.9); color: white;
+            padding: 8px 12px; border-radius: 4px; font-size: 13px;
+            pointer-events: none; opacity: 0; transition: opacity 0.2s; z-index: 100;
+        }
+
+        .chart-line { transition: opacity 0.2s, stroke-width 0.2s; fill: none; }
+        .tree-node { transition: opacity 0.2s; cursor: pointer; }
+        .year-line { stroke: #dc3545; stroke-dasharray: 4; stroke-width: 2; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <header>
+        <h1>UK Renewable Energy Consumption Dynamics</h1>
+        <p>Interactive temporal trends and hierarchical distribution. Use the playback controls to see data evolve.</p>
+    </header>
+
+    <div class="dashboard-container">
+        <div class="panel">
+            <div class="panel-header">
+                <div class="panel-title" id="temporalTitle">Temporal Trend: All Industries</div>
+                <button class="btn" id="resetBtn">Reset View</button>
+            </div>
+            <div class="chart-container" id="temporalChart">
+                <div class="tooltip" id="tempTooltip"></div>
+            </div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-header">
+                <div class="panel-title">Distribution (<span id="yearLabel">2023</span>)</div>
+                <div class="controls">
+                    <button class="btn btn-play" id="playBtn">▶ Play</button>
+                    <input type="range" id="yearSlider" min="1990" max="2023" step="1" value="2023">
+                </div>
+            </div>
+            <div class="chart-container" id="hierarchicalChart">
+                <div class="tooltip" id="treeTooltip"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- GLOBALS & SHARED STATE ---
+        let dataset = [];
+        let industries = [];
+        let selectedYear = 2023;
+        let selectedIndustry = null; 
+        
+        let xScale; // Shared scale for synchronizing the line chart
+        let treeSvg, treeG; // Shared SVG group for Treemap transitions
+        let isPlaying = false;
+        let playInterval;
+
+        const colorScale = d3.scaleOrdinal(d3.schemeTableau10);
+
+        // --- 1. DATA LOADING ---
+        d3.csv("table_1b_reallocated_use.csv").then(data => {
+            industries = data.columns.filter(c => c !== "Year" && c !== "Total" && !c.includes("Column2"));
+            dataset = data.map(d => {
+                let row = { Year: +d.Year };
+                industries.forEach(ind => row[ind] = +d[ind] || 0);
+                return row;
+            });
+
+            // Initialize UI and Charts
+            initHierarchicalChart(); // Setup the SVG once
+            drawTemporalChart();
+            updateHierarchicalChart(); // Draw initial boxes
+
+            // --- EVENT LISTENERS ---
+            d3.select("#resetBtn").on("click", () => {
+                selectedIndustry = null;
+                d3.select("#temporalTitle").text("Temporal Trend: All Industries");
+                drawTemporalChart();
+                highlightData(null);
+            });
+
+            d3.select("#yearSlider").on("input", function() {
+                updateYearState(+this.value);
+            });
+
+            d3.select("#playBtn").on("click", function() {
+                if (isPlaying) {
+                    clearInterval(playInterval);
+                    d3.select(this).text("▶ Play").attr("class", "btn btn-play");
+                    isPlaying = false;
+                } else {
+                    d3.select(this).text("⏸ Pause").attr("class", "btn btn-pause");
+                    isPlaying = true;
+                    playInterval = setInterval(() => {
+                        let nextYear = selectedYear + 1;
+                        if (nextYear > 2023) nextYear = 1990; // Loop back
+                        updateYearState(nextYear);
+                        d3.select("#yearSlider").property("value", nextYear);
+                    }, 600); // 600ms per year animation speed
+                }
+            });
+        });
+
+        // --- SYNCHRONIZED STATE UPDATER ---
+        function updateYearState(year) {
+            selectedYear = year;
+            d3.select("#yearLabel").text(selectedYear);
+            
+            // Move the line dynamically
+            if(xScale) {
+                d3.select(".year-line")
+                  .transition().duration(200)
+                  .attr("x1", xScale(selectedYear))
+                  .attr("x2", xScale(selectedYear));
+            }
+            
+            // Trigger Treemap transition
+            updateHierarchicalChart();
+        }
+
+        // --- 2. CROSS-HIGHLIGHTING ---
+        function highlightData(industryName) {
+            if (!industryName) {
+                d3.selectAll('.chart-line').style('opacity', 1).attr('stroke-width', 2);
+                d3.selectAll('.tree-node').style('opacity', 1).attr('stroke', 'none');
+                return;
+            }
+            d3.selectAll('.chart-line').style('opacity', 0.1).attr('stroke-width', 1);
+            d3.selectAll('.tree-node').style('opacity', 0.2);
+
+            d3.selectAll('.chart-line').filter(d => d.id === industryName)
+              .style('opacity', 1).attr('stroke-width', 4).raise();
+
+            d3.selectAll('.tree-node').filter(d => d.data.name === industryName)
+              .style('opacity', 1).attr('stroke', '#000').attr('stroke-width', 2);
+        }
+
+        // --- 3. TEMPORAL CHART ---
+        function drawTemporalChart() {
+            const container = d3.select("#temporalChart");
+            container.selectAll("svg").remove();
+
+            const width = container.node().clientWidth;
+            const height = container.node().clientHeight;
+            const margin = {top: 20, right: 20, bottom: 30, left: 50};
+
+            const svg = container.append("svg").attr("viewBox", `0 0 ${width} ${height}`);
+            const tooltip = d3.select("#tempTooltip");
+
+            xScale = d3.scaleLinear()
+                .domain(d3.extent(dataset, d => d.Year))
+                .range([margin.left, width - margin.right]);
+
+            let yMax = 0, chartData = [];
+
+            if (selectedIndustry) {
+                yMax = d3.max(dataset, d => d[selectedIndustry]);
+                chartData = [{ id: selectedIndustry, values: dataset.map(d => ({ Year: d.Year, value: d[selectedIndustry] })) }];
+            } else {
+                yMax = d3.max(dataset, d => d3.max(industries, ind => d[ind]));
+                chartData = industries.map(ind => ({
+                    id: ind, values: dataset.map(d => ({ Year: d.Year, value: d[ind] }))
+                }));
+            }
+
+            const y = d3.scaleLinear().domain([0, yMax * 1.1]).range([height - margin.bottom, margin.top]);
+
+            svg.append("g").attr("transform", `translate(0,${height - margin.bottom})`).call(d3.axisBottom(xScale).tickFormat(d3.format("d")));
+            svg.append("g").attr("transform", `translate(${margin.left},0)`).call(d3.axisLeft(y));
+
+            const yearLine = svg.append("line")
+                .attr("class", "year-line")
+                .attr("x1", xScale(selectedYear)).attr("x2", xScale(selectedYear))
+                .attr("y1", margin.top).attr("y2", height - margin.bottom);
+
+            if (selectedIndustry) {
+                const area = d3.area().x(d => xScale(d.Year)).y0(y(0)).y1(d => y(d.value));
+                svg.append("path").datum(chartData[0].values).attr("fill", colorScale(selectedIndustry)).attr("opacity", 0.5).attr("d", area);
+            }
+
+            const lineGen = d3.line().x(d => xScale(d.Year)).y(d => y(d.value)).curve(d3.curveMonotoneX);
+            
+            svg.selectAll(".chart-line")
+                .data(chartData)
+                .enter().append("path").attr("class", "chart-line").attr("d", d => lineGen(d.values)).attr("stroke", d => colorScale(d.id))
+                .on("mouseover", (e, d) => {
+                    if(!selectedIndustry) highlightData(d.id);
+                    tooltip.style("opacity", 1).html(`<strong>${d.id.split('-')[0]}</strong>`)
+                           .style("left", (e.pageX + 10) + "px").style("top", (e.pageY - 20) + "px");
+                })
+                .on("mouseout", () => {
+                    if(!selectedIndustry) highlightData(null);
+                    tooltip.style("opacity", 0);
+                });
+
+            // CROSS-SELECTION click interaction
+            svg.append("rect")
+                .attr("width", width - margin.left - margin.right).attr("height", height - margin.top - margin.bottom)
+                .attr("x", margin.left).attr("y", margin.top).attr("fill", "transparent").style("cursor", "crosshair")
+                .on("click", (event) => {
+                    const [mouseX] = d3.pointer(event);
+                    const clickedYear = Math.round(xScale.invert(mouseX));
+                    if (clickedYear >= 1990 && clickedYear <= 2023) {
+                        d3.select("#yearSlider").property("value", clickedYear);
+                        updateYearState(clickedYear);
+                    }
+                });
+        }
+
+        // --- 4. HIERARCHICAL CHART (DYNAMIC TRANSITIONS) ---
+        // Step 4A: Initialize the SVG base only once
+        function initHierarchicalChart() {
+            const container = d3.select("#hierarchicalChart");
+            const width = container.node().clientWidth;
+            const height = container.node().clientHeight;
+            treeSvg = container.append("svg").attr("viewBox", `0 0 ${width} ${height}`);
+            treeG = treeSvg.append("g");
+        }
+
+        // Step 4B: The D3 General Update Pattern
+        function updateHierarchicalChart() {
+            const container = d3.select("#hierarchicalChart");
+            const width = container.node().clientWidth;
+            const height = container.node().clientHeight;
+            const tooltip = d3.select("#treeTooltip");
+
+            const yearData = dataset.find(d => d.Year === selectedYear);
+
+            const rootData = {
+                name: "Industries",
+                children: industries.map(ind => ({ name: ind, value: yearData[ind] })).filter(d => d.value > 0)
+            };
+
+            const root = d3.hierarchy(rootData).sum(d => d.value).sort((a, b) => b.value - a.value);
+            d3.treemap().size([width, height]).paddingInner(2)(root);
+
+            const leaves = root.leaves();
+
+            // Data Join using the Industry Name as the key
+            const nodes = treeG.selectAll(".tree-node").data(leaves, d => d.data.name);
+
+            // ENTER section (New boxes appearing)
+            const nodesEnter = nodes.enter().append("g")
+                .attr("class", "tree-node")
+                .attr("transform", d => `translate(${d.x0},${d.y0})`)
+                .style("opacity", 0) // Start invisible
+                .on("mouseover", (event, d) => {
+                    if (!selectedIndustry) highlightData(d.data.name);
+                    tooltip.style("opacity", 1)
+                           .html(`<strong>${d.data.name}</strong><br>Val: ${d.data.value.toFixed(3)} Mtoe`)
+                           .style("left", (event.pageX + 10) + "px").style("top", (event.pageY - 28) + "px");
+                })
+                .on("mouseout", () => {
+                    if (!selectedIndustry) highlightData(null);
+                    tooltip.style("opacity", 0);
+                })
+                .on("click", (event, d) => {
+                    selectedIndustry = d.data.name;
+                    d3.select("#temporalTitle").text(`Temporal Trend: ${selectedIndustry.split('-')[0].trim()}`);
+                    drawTemporalChart();
+                    highlightData(selectedIndustry); // keep highlighted
+                });
+
+            nodesEnter.append("rect")
+                .attr("fill", d => colorScale(d.data.name))
+                .attr("width", d => Math.max(0, d.x1 - d.x0))
+                .attr("height", d => Math.max(0, d.y1 - d.y0));
+
+            nodesEnter.append("text")
+                .attr("x", 4).attr("y", 14)
+                .style("font-size", "11px").style("fill", "white").style("pointer-events", "none");
+
+            // UPDATE section (Smooth transitions for existing boxes)
+            const nodesMerge = nodesEnter.merge(nodes);
+            
+            // D3 Transition implementation!
+            const t = d3.transition().duration(600).ease(d3.easeCubicOut);
+
+            nodesMerge.transition(t)
+                .attr("transform", d => `translate(${d.x0},${d.y0})`)
+                .style("opacity", 1); // Fade in
+
+            nodesMerge.select("rect").transition(t)
+                .attr("width", d => Math.max(0, d.x1 - d.x0))
+                .attr("height", d => Math.max(0, d.y1 - d.y0));
+
+            nodesMerge.select("text").transition(t)
+                .text(d => (d.x1 - d.x0) > 40 && (d.y1 - d.y0) > 20 ? d.data.name.split("-")[0].trim() : "");
+
+            // EXIT section (Boxes disappearing when data is zero)
+            nodes.exit().transition(t).style("opacity", 0).remove();
+        }
+        
+        window.addEventListener('resize', () => {
+            if(dataset.length > 0) {
+                drawTemporalChart();
+                treeSvg.selectAll("*").remove(); // Hard reset on resize
+                treeG = treeSvg.append("g");
+                updateHierarchicalChart();
+            }
+        });
+    </script>
+</body>
+</html>
